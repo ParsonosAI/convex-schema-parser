@@ -425,6 +425,75 @@ expectedSchemaWithVectorIndex =
           }
     }
 
+-- Spread fields retain their first position while later writes replace their values.
+sampleSchemaWithSpreads :: String
+sampleSchemaWithSpreads =
+  unlines
+    [ "const instruction_write_fields = { title: v.string(), version: v.string() };",
+      "const instruction_validator = { ...instruction_write_fields, version: v.number() };",
+      "const chained_fields = { version: v.boolean(), ...instruction_validator, extra: v.string() };",
+      "const nested_validator = v.object({ before: v.boolean(), ...chained_fields, title: v.number() });",
+      "export default defineSchema({",
+      "  instructions: defineTable(instruction_validator),",
+      "  inline: defineTable({ version: v.boolean(), ...chained_fields, extra: v.number(), nested: nested_validator })",
+      "});"
+    ]
+
+expectedSchemaWithSpreads :: Schema.ParsedFile
+expectedSchemaWithSpreads =
+  Schema.ParsedFile
+    { Schema.parsedConstants =
+        Map.fromList
+          [ ("instruction_write_fields", Schema.VObject [("title", Schema.VString), ("version", Schema.VString)]),
+            ("instruction_validator", Schema.VObject [("title", Schema.VString), ("version", Schema.VNumber)]),
+            ("chained_fields", Schema.VObject [("version", Schema.VNumber), ("title", Schema.VString), ("extra", Schema.VString)]),
+            ("nested_validator", Schema.VObject [("before", Schema.VBoolean), ("version", Schema.VNumber), ("title", Schema.VNumber), ("extra", Schema.VString)])
+          ],
+      Schema.parsedSchema =
+        Schema.Schema
+          [ Schema.Table "instructions" [Schema.Field "title" Schema.VString, Schema.Field "version" Schema.VNumber] [],
+            Schema.Table
+              "inline"
+              [ Schema.Field "version" Schema.VNumber,
+                Schema.Field "title" Schema.VString,
+                Schema.Field "extra" Schema.VNumber,
+                Schema.Field "nested" (Schema.VReference "nested_validator")
+              ]
+              []
+          ]
+    }
+
+sampleSchemaWithRest :: String
+sampleSchemaWithRest =
+  unlines
+    [ "const asset_fields = { name: v.string(), purpose: v.string(), group_id: v.id(\"groups\") };",
+      "const { purpose: _purpose, group_id, ...creation_fields } = asset_fields;",
+      "const editing_fields = { ...creation_fields, purpose: v.literal(\"editing\") };",
+      "export default defineSchema({ assets: defineTable({ payload: v.object(editing_fields) }) });"
+    ]
+
+expectedSchemaWithRest :: Schema.ParsedFile
+expectedSchemaWithRest =
+  let creation = [("name", Schema.VString)]
+      editing = creation ++ [("purpose", Schema.VLiteral "editing")]
+   in Schema.ParsedFile
+        { Schema.parsedConstants =
+            Map.fromList
+              [ ("asset_fields", Schema.VObject (creation ++ [("purpose", Schema.VString), ("group_id", Schema.VId "groups")])),
+                ("creation_fields", Schema.VObject creation),
+                ("editing_fields", Schema.VObject editing)
+              ],
+          Schema.parsedSchema = Schema.Schema [Schema.Table "assets" [Schema.Field "payload" (Schema.VObject editing)] []]
+        }
+
+rejectSchemaTest :: String -> String -> Test
+rejectSchemaTest testName input =
+  testName ~: TestCase $ do
+    result <- Schema.parseSchema input
+    case result of
+      Left _ -> pure ()
+      Right parsedFile -> assertFailure ("Expected parser rejection, got: " ++ show parsedFile)
+
 -- Main test suite combining all cases.
 tests :: Test
 tests =
@@ -438,5 +507,10 @@ tests =
         runSchemaTest "parses array of primitives" sampleArrayOfPrimitives expectedArrayOfPrimitives,
         runSchemaTest "sanitizes union literals with special characters" sampleSchemaWithUnionsToSanitize expectedSchemaWithSanitizedUnions,
         runSchemaTest "parses vector indexes" sampleSchemaWithVectorIndex expectedSchemaWithVectorIndex,
-        runSchemaTest "parses search indexes" sampleSchemaWithSearchIndex expectedSchemaWithSearchIndex
+        runSchemaTest "parses search indexes" sampleSchemaWithSearchIndex expectedSchemaWithSearchIndex,
+        runSchemaTest "expands object spreads with ordered overrides" sampleSchemaWithSpreads expectedSchemaWithSpreads,
+        runSchemaTest "resolves object rest and named v.object arguments" sampleSchemaWithRest expectedSchemaWithRest,
+        rejectSchemaTest "rejects an unknown spread" "export default defineSchema({ t: defineTable({ ...missing }) });",
+        rejectSchemaTest "rejects a non-object spread" "const scalar = v.string(); export default defineSchema({ t: defineTable({ ...scalar }) });",
+        rejectSchemaTest "rejects a malformed spread" "export default defineSchema({ t: defineTable({ ... }) });"
       ]

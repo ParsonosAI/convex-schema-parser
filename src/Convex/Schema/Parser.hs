@@ -20,14 +20,16 @@ where
 
 import Control.Monad
 import Data.Char (isAlphaNum, isLetter)
+import Data.Containers.ListUtils (nubOrd)
 import Data.Map (Map)
 import qualified Data.Map as Map
-import Debug.Trace (trace)
 import Text.Parsec
+import Text.Parsec.Error (Message (Message), newErrorMessage)
 import qualified Text.Parsec.Language as Token
 import qualified Text.Parsec.Token as Token
 
-type SchemaParser a = ParsecT String ParserState IO a
+-- Spread resolution failures must survive the definition scan's backtracking.
+type SchemaParser a = ParsecT String ParserState (Either ParseError) a
 
 data ParserState = ParserState
   { psConstants :: Map String ConvexType
@@ -115,7 +117,7 @@ isLiteral :: ConvexType -> Bool
 isLiteral (VLiteral _) = True
 isLiteral _ = False
 
-langDef :: Token.GenLanguageDef String ParserState IO
+langDef :: Token.GenLanguageDef String ParserState (Either ParseError)
 langDef =
   Token.LanguageDef
     { Token.commentStart = "/*",
@@ -129,7 +131,6 @@ langDef =
       Token.identLetter = alphaNum <|> char '_',
       Token.reservedNames =
         [ "defineSchema",
-          "defineSchema(",
           "defineTable",
           "v",
           "export",
@@ -144,7 +145,7 @@ langDef =
       Token.caseSensitive = True
     }
 
-lexer :: Token.GenTokenParser String ParserState IO
+lexer :: Token.GenTokenParser String ParserState (Either ParseError)
 lexer = Token.makeTokenParser langDef
 
 whiteSpace :: SchemaParser ()
@@ -180,15 +181,37 @@ itemEnd = do
   optional (lexeme (char ';'))
   whiteSpace
 
-fieldToTuple :: Field -> (String, ConvexType)
-fieldToTuple (Field name typ) = (name, typ)
+objectFieldsParser :: SchemaParser [(String, ConvexType)]
+objectFieldsParser = do
+  entries <- concat <$> braces (sepEndBy (spread <|> property) (lexeme $ char ','))
+  -- Overwrites change the value, not the property's original position.
+  let values = Map.fromList entries
+  return [(key, values Map.! key) | key <- nubOrd (map fst entries)]
+  where
+    property = do
+      key <- identifier <|> stringLiteral
+      void $ lexeme $ char ':'
+      value <- convexTypeParser
+      return [(key, value)]
 
-fieldParser :: SchemaParser Field
-fieldParser = lexeme $ do
-  key <- identifier <|> stringLiteral
-  void $ lexeme $ char ':'
-  value <- convexTypeParser
-  return $ Field key value
+    spread = do
+      pos <- getPosition
+      void $ lexeme $ string "..."
+      name <- identifier
+      constants <- psConstants <$> getState
+      case lookupObjectFields constants name of
+        Just fields -> return fields
+        Nothing -> mkPT $ \_ -> Left $ newErrorMessage (Message ("Cannot spread unknown or non-object constant: " ++ name)) pos
+
+lookupObjectFields :: Map String ConvexType -> String -> Maybe [(String, ConvexType)]
+lookupObjectFields constants = go []
+  where
+    go seen name
+      | name `elem` seen = Nothing
+      | otherwise = case Map.lookup name constants of
+          Just (VObject fields) -> Just fields
+          Just (VReference target) -> go (name : seen) target
+          _ -> Nothing
 
 -- After parsing a ConvexType, optionally swallow a trailing TS-style cast:
 --   v.string() as IsbnValidator
@@ -319,36 +342,33 @@ indexParser = lexeme $ do
         "filterFields" -> FilterFieldsOption <$> brackets (sepEndBy stringLiteral (lexeme $ char ','))
         _ -> fail $ "Unknown vectorIndex option: " ++ key
 
-tableParser :: SchemaParser Table
-tableParser = lexeme $ do
+tableParser :: Map String ConvexType -> SchemaParser Table
+tableParser constants = lexeme $ do
   tName <- identifier <|> stringLiteral
   void $ lexeme $ char ':'
   reserved "defineTable"
-  fields <- parens $ do
-    tableDef <-
-      (try (VObject . map fieldToTuple <$> braces (sepEndBy fieldParser (lexeme $ char ','))))
-        <|> (VReference <$> identifier)
-    case tableDef of
-      VReference refName -> trace ("refName parsed: " ++ show refName) $ do
-        st <- getState
-        trace ("psConstants keys: " ++ show (Map.keys (psConstants st))) $
-          case Map.lookup refName (psConstants st) of
-            Just (VObject fs) -> return $ map (\(n, t) -> Field n t) fs
-            _ -> fail $ "Table '" ++ tName ++ "' references an unknown or non-object constant: " ++ refName
-      VObject fs -> return $ map (\(n, t) -> Field n t) fs
-      _ -> fail "Invalid table definition: expected an object or a reference."
+  fields <- parens $ objectFieldsParser <|> do
+    refName <- identifier
+    case lookupObjectFields constants refName of
+      Just fs -> return fs
+      Nothing -> fail $ "Table '" ++ tName ++ "' references an unknown or non-object constant: " ++ refName
 
   -- After parsing defineTable(...), now look for zero or more chained .index() calls.
   indexes <- many indexParser
 
   itemEnd
-  return $ Table tName fields indexes
+  return $ Table tName (map (uncurry Field) fields) indexes
 
 structParser :: SchemaParser ConvexType
-structParser = do
-  res <- VObject . map fieldToTuple <$> braces (sepEndBy fieldParser (lexeme $ char ','))
-  itemEnd
-  return res
+structParser = VObject <$> objectFieldsParser
+
+objectArgumentParser :: SchemaParser ConvexType
+objectArgumentParser = structParser <|> do
+  name <- identifier
+  constants <- psConstants <$> getState
+  case lookupObjectFields constants name of
+    Just fields -> return $ VObject fields
+    Nothing -> fail $ "v.object references an unknown or non-object constant: " ++ name
 
 convexTypeParser :: SchemaParser ConvexType
 convexTypeParser = withOptionalAs convexTypeCore
@@ -376,7 +396,7 @@ convexTypeCore =
         "any" -> VAny <$ parens (return ())
         "id" -> VId <$> parens stringLiteral
         "array" -> VArray <$> parens convexTypeParser
-        "object" -> parens structParser
+        "object" -> parens objectArgumentParser
         "optional" -> VOptional <$> parens convexTypeParser
         "union" -> VUnion <$> parens (sepEndBy convexTypeParser (lexeme $ char ','))
         "literal" -> VLiteral <$> parens stringLiteral
@@ -409,10 +429,33 @@ topLevelConstParser = lexeme $ do
   constName <- identifier
   void $ lexeme $ char '='
   constType <-
-    try (reserved "defineTable" *> (VObject . map fieldToTuple <$> parens (braces (many fieldParser))))
+    try (reserved "defineTable" *> parens structParser)
       <|> convexTypeParser
   topLevelStatementEnd
   modifyState (\s -> s {psConstants = Map.insert constName constType (psConstants s)})
+
+-- Collect the remaining fields from `const { key: local, ...rest } = fields`.
+topLevelObjectRestParser :: SchemaParser ()
+topLevelObjectRestParser = do
+  reserved "const"
+  (excluded, rest) <- braces $ do
+    keys <- many $ do
+      key <- identifier <|> stringLiteral
+      optional (lexeme (char ':') *> identifier)
+      void $ lexeme $ char ','
+      return key
+    void $ lexeme $ string "..."
+    name <- identifier
+    return (keys, name)
+  void $ lexeme $ char '='
+  source <- identifier
+  topLevelStatementEnd
+  constants <- psConstants <$> getState
+  case lookupObjectFields constants source of
+    Just fields -> do
+      let remaining = filter ((`notElem` excluded) . fst) fields
+      modifyState (\s -> s {psConstants = Map.insert rest (VObject remaining) (psConstants s)})
+    Nothing -> fail $ "Cannot destructure unknown or non-object constant: " ++ source
 
 topLevelTypeParser :: SchemaParser ()
 topLevelTypeParser = lexeme $ do
@@ -426,26 +469,28 @@ topLevelTypeParser = lexeme $ do
   modifyState (\s -> s {psConstants = Map.insert typeName refType (psConstants s)})
 
 parseSchema :: String -> IO (Either ParseError ParsedFile)
-parseSchema input = do
-  -- First Pass: Collect all top-level definitions (consts and types).
-  let definitionsPassParser = many (try topLevelConstParser <|> try topLevelTypeParser <|> (anyChar >> return ()))
-  constsState <- execParser (definitionsPassParser *> getState) initialState "(schema.ts)" input
+parseSchema input = pure $ do
+  (schemaStart, constants) <- run definitionsPass
+  schema <- run $ do
+    void $ setParserState schemaStart
+    reserved "defineSchema"
+    Schema <$> parens (braces (many (tableParser constants)))
+  return $ ParsedFile constants schema
+  where
+    run p = join $ runParserT p initialState "(schema.ts)" input
 
-  -- Second Pass: Parse the schema, using the constants we just found.
-  let schemaPassParser = do
-        _ <- manyTill anyChar (lookAhead (try (reserved "defineSchema(")))
-        reserved "defineSchema"
-        tables <- parens $ braces $ many tableParser
-        return $ Schema tables
+    definitionsPass = do
+      whiteSpace
+      void $ manyTill definition (lookAhead (try (reserved "defineSchema" *> char '(')))
+      -- Spreads use only the constants initialized at the schema expression.
+      -- Ordinary table references retain access to all collected definitions.
+      schemaStart <- getParserState
+      skipMany definition
+      constants <- psConstants <$> getState
+      return (schemaStart, constants)
 
-  schemaResult <- execParser schemaPassParser constsState "(schema.ts)" input
+    definition = try topLevelConstParser <|> try topLevelObjectRestParser <|> try topLevelTypeParser <|> lexeme (skipQuoted <|> void anyChar)
 
-  return $ Right (ParsedFile (psConstants constsState) schemaResult)
-
--- | A helper to run a parser and return the result, simplifying error handling.
-execParser :: SchemaParser a -> ParserState -> SourceName -> String -> IO a
-execParser p st name input = do
-  result <- runParserT p st name input
-  case result of
-    Left err -> fail (show err)
-    Right res -> return res
+    skipQuoted = try $ do
+      quote <- oneOf "\"'`"
+      void $ manyTill (void (char '\\' *> anyChar) <|> void anyChar) (char quote)

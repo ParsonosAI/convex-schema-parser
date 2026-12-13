@@ -6,6 +6,7 @@ import qualified Backend.Python as Python
 import qualified Convex.Action.Parser as Action
 import qualified Convex.Parser as Convex
 import qualified Convex.Schema.Parser as Schema
+import Data.Char (isSpace)
 import Data.List (isInfixOf)
 import qualified Data.Map as Map
 import Test.HUnit
@@ -169,11 +170,40 @@ testMutuallyReferencingTableIds = "generates mutually referencing table IDs" ~: 
     generated
   assertContains "project_id: Id['ProjectsDoc'] = Field(...)" generated
 
+testNullReturnAnnotation :: Test
+testNullReturnAnnotation = "null-returning wrappers have a valid None annotation" ~: TestCase $ do
+  let func =
+        Action.ConvexFunction
+          { Action.funcName = "result",
+            Action.funcPath = "returns",
+            Action.funcType = Action.Mutation,
+            Action.funcArgs = [],
+            Action.funcReturn = Schema.VNull
+          }
+      project =
+        Convex.ParsedProject
+          { Convex.ppConstants = Map.empty,
+            Convex.ppSchema = Schema.Schema {Schema.getTables = []},
+            Convex.ppFunctions = [func]
+          }
+      generated = Python.generatePythonCode project
+      compactLines = map (filter (not . isSpace)) (lines generated)
+      signature = concat (filter ("defresult(" `isInfixOf`) compactLines)
+
+  -- The public return type must describe a null-only result.
+  assertContains ")->None:" signature
+  -- Evaluating this expression raises TypeError, whether emitted in the
+  -- public signature or a local annotation. Do not depend on local names.
+  assertBool
+    "Null-returning wrappers must not emit the invalid expression None | None"
+    (not ("None|None" `isInfixOf` concat compactLines))
+
 tests :: Test
 tests =
   "Python Serialization"
     ~: TestList
       [ testDistinctUnionModels,
         testOptionalAndNullableSerialization,
-        testMutuallyReferencingTableIds
+        testMutuallyReferencingTableIds,
+        testNullReturnAnnotation
       ]

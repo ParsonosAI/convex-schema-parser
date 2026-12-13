@@ -239,7 +239,10 @@ generateFunction constants level func =
               ]
           )
         _ ->
-          let hint = rawReturnHint ++ " | None"
+          let hint =
+                if returnHintAllowsNone Set.empty (Action.funcReturn func)
+                  then rawReturnHint
+                  else rawReturnHint ++ " | None"
               rawResultDeclaration =
                 if isModelReturn
                   then "raw_result = "
@@ -273,6 +276,16 @@ generateFunction constants level func =
             indent (level + 2) "raise"
           ]
    in (funcCode, defsFromArgs ++ defsFromReturn, depsFromArgs `Set.union` depsFromReturn)
+  where
+    -- Optional hints already include None even when explicit null is not accepted.
+    returnHintAllowsNone seen typ = case typ of
+      Schema.VOptional _ -> True
+      Schema.VUnion types -> any (returnHintAllowsNone seen) types
+      Schema.VReference name
+        | name `Set.member` seen -> False
+        | otherwise -> maybe False (returnHintAllowsNone (Set.insert name seen)) (Map.lookup name constants)
+      Schema.VVoid -> True
+      _ -> acceptsNull constants typ
 
 generateSubscriptionFunction :: Map.Map String Schema.ConvexType -> Int -> Action.ConvexFunction -> (String, [Definition], Set.Set String)
 generateSubscriptionFunction constants level func =
